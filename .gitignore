@@ -1,0 +1,31 @@
+# Build outputs
+pc/dist/
+pc/obj/
+pc/bin/
+*.exe
+*.pdb
+*.user
+*.suo
+
+# Runtime config / logs (user-specific)
+config.json
+*.log
+
+# VR Android / Gradle build outputs
+vr/.gradle/
+vr/.kotlin/
+vr/build/
+vr/app/build/
+vr/local.properties
+vr/signing.properties
+vr/dist/
+*.apk
+*.jks
+*.keystore
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+.vscode/
