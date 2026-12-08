@@ -1,6 +1,7 @@
 # PICOSpacePro 文件互传（PICO OS 6 跨屏文件互通）
 
 本项目由 **UEXM（B站晓梦 · 一名VR个人开发者）** 个人开发的免费开源项目（MIT License）。  
+📺 **B站使用教程**：[PICOSpacePro免费开源项目-VR电脑文件互通，自定义虚拟屏幕预告](https://www.bilibili.com/video/BV1a9CFzEE2o/)  
 联系方式：QQ `1072858513` · 微信 `a1072858513` · 邮箱 `a134448643@gmail.com` / `1072858513@qq.com`
 
 > **AI 二次开发速读入口**：将本仓库拖入任意 AI 编程工具（Antigravity / Codex / Cursor / Claude Code）并阅读本文件即可直接修改与编译。
