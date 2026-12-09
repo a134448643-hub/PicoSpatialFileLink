@@ -19,6 +19,8 @@
   - 类 Windows 资源管理器操作：框选、Ctrl/Shift 多选、拖入子文件夹/左侧快捷位置/上一级按钮移动、右键菜单（打开/固定/重命名/新建文件夹/删除）、双击名称原地改名、`F2` / `Delete` / `Ctrl+A`、截图录屏实时自动刷新。
 - **PC 端（`PICOSpacePro文件互传.exe`）**
   - 纯 C# `.NET Framework 4.8` 单文件原生程序（~195 KB，零外部依赖，免管理员运行），支持低功耗休眠待命、首次头显配对授权（本地持久信任，可在托盘清除）、开机静默自启、关闭隐藏托盘、一键防火墙放行、专用/公用网络检测修复、多屏/虚拟屏跟随鼠标弹出与 Per-Monitor DPI 自适应；头显左下角点击「已联动」胶囊可直接唤出电脑端设置窗口。
+- **macOS 端（`mac/` · Beta）**
+  - 纯原生 Swift / AppKit（Universal `arm64 + x86_64`，零第三方依赖，与现有 PICO OS 6 头显 APK 完全兼容无需升级 APK）。支持双向互传（桌面与 Finder 文件夹直写）、HMAC-SHA256 双向挑战配对、菜单栏常驻、开机静默自启（LaunchAgent）、头显端唤出 Mac 设置窗口与一键复制诊断日志。首次使用需在「系统设置 → 隐私与安全性」授予**辅助功能**与**自动化（访达）**权限；由于未购买 Apple 开发者签名，首次打开未公证 Beta 包请右键点击 App →「打开」（或在终端执行 `xattr -dr com.apple.quarantine "/Applications/PICOSpacePro文件互传.app"`）。
 
 ---
 
@@ -50,6 +52,17 @@ PicoSpatialFileLink/
 │           ├── SettingsForm.cs                # 控制中心（Per-Monitor DPI、自绘圆角控件、关于浮层）
 │           ├── DragOverlayForm.cs             # 电脑底部待发送/进度浮条
 │           └── TrayAppContext.cs              # 托盘图标与生命周期管理
+├── mac/                                       # macOS 原生伴侣端（Swift 5.9+ / AppKit，Beta）
+│   ├── Package.swift                          # SwiftPM 配置（macOS 12+，零外部依赖）
+│   ├── build.sh                               # 一键构建 Universal .app (arm64 + x86_64) 与 zip
+│   ├── Resources/Info.plist                   # LSUIElement、局域网与自动化权限声明
+│   ├── Tests/protocol_selftest.py             # macOS CI 端到端协议与安全自测脚本
+│   └── Sources/PicoSpatialFileLinkMac/
+│       ├── main.swift                         # 单实例唤醒、CLI(--probe/--headless-test/--background)
+│       ├── Core/                              # BridgeEngine / AppConfig / Models / NetworkHelper
+│       ├── Protocol/                          # HttpBridgeServer / UdpDiscovery / VrHttpClient
+│       ├── Platform/                          # FinderWatcher / SystemSetup / ImageThumb
+│       └── UI/                                # SettingsWindowController / DragOverlayPanel / AppDelegate
 └── vr/
     ├── build.ps1                              # Gradle 离线编译 -> vr/dist/PicoFileLink.apk
     └── app/src/main/
@@ -90,7 +103,11 @@ powershell -ExecutionPolicy Bypass -File "pc\build.ps1"
 powershell -ExecutionPolicy Bypass -File "vr\build.ps1"
 # 产物：vr\dist\PicoFileLink.apk
 
-# 3. 安装到头显（USB 或局域网 Wi-Fi ADB 均可）
+# 3. 编译 macOS 端（需在 macOS 12+ 安装 Xcode Command Line Tools；也支持 GitHub Actions 自动编译）
+bash mac/build.sh
+# 产物：mac/dist/PICOSpacePro文件互传.app 与 mac/dist/PICOSpaceProFileLink-macOS-Beta.zip
+
+# 4. 安装到头显（USB 或局域网 Wi-Fi ADB 均可）
 adb devices
 adb -s <设备序列号或IP:5555> install -r "vr\dist\PicoFileLink.apk"
 ```

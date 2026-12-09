@@ -23,6 +23,12 @@ vr/dist/
 *.jks
 *.keystore
 
+# macOS Swift build outputs
+mac/.build/
+mac/dist/
+*.app/
+*.icns
+
 # OS / IDE
 .DS_Store
 Thumbs.db

@@ -1,0 +1,37 @@
+name: Build & Verify macOS Companion (Beta)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "mac/**"
+      - ".github/workflows/build-mac.yml"
+
+jobs:
+  build-and-test-mac:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Swift & Xcode toolchain
+        run: |
+          swift --version
+          xcodebuild -version || true
+
+      - name: Build native release binary for self-test
+        working-directory: mac
+        run: swift build -c release
+
+      - name: Run automated protocol & security self-test
+        run: python3 mac/Tests/protocol_selftest.py mac/.build/release/PicoSpatialFileLinkMac
+
+      - name: Build Universal (.app arm64 + x86_64) & package zip
+        run: bash mac/build.sh
+
+      - name: Upload macOS Beta artifact (for testing & Codex review)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PICOSpaceProFileLink-macOS-Beta
+          path: mac/dist/PICOSpaceProFileLink-macOS-Beta.zip
+          retention-days: 30
