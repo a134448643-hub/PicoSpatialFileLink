@@ -21,10 +21,28 @@ jobs:
 
       - name: Build native release binary for self-test
         working-directory: mac
-        run: swift build -c release
+        run: |
+          set +e
+          swift build -c release 2>&1 | tee /tmp/swift_build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E "error:|fatal error:" /tmp/swift_build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
       - name: Run automated protocol & security self-test
-        run: python3 mac/Tests/protocol_selftest.py mac/.build/release/PicoSpatialFileLinkMac
+        run: |
+          set +e
+          python3 mac/Tests/protocol_selftest.py mac/.build/release/PicoSpatialFileLinkMac 2>&1 | tee /tmp/selftest.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            tail -n 30 /tmp/selftest.log | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
       - name: Build Universal (.app arm64 + x86_64) & package zip
         run: bash mac/build.sh

@@ -112,7 +112,7 @@ public enum VrHttpClient {
         let partPath = (destDir as NSString).appendingPathComponent(partName)
 
         // Create exclusive temp file (O_CREAT | O_EXCL | O_WRONLY)
-        let fd = Darwin.open(partPath, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR)
+        let fd = open(partPath, O_CREAT | O_EXCL | O_WRONLY, mode_t(S_IRUSR | S_IWUSR))
         if fd < 0 {
             throw VrHttpError.ioFailed("无法创建临时文件")
         }

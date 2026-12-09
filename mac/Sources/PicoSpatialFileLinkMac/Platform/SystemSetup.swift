@@ -55,7 +55,7 @@ public enum SystemSetup {
             guard let ptr = rawBuf.baseAddress else { return kParamErr }
             return AECreateDesc(typeAppBundleId, ptr, data.count, &desc)
         }
-        guard createRc == noErr else { return .notDetermined }
+        guard createRc == 0 else { return .notDetermined }
         defer { AEDisposeDesc(&desc) }
 
         let status = AEDeterminePermissionToAutomateTarget(
@@ -65,7 +65,7 @@ public enum SystemSetup {
             prompt
         )
         switch status {
-        case noErr:
+        case 0:
             return .granted
         case kErrAENotPermitted:
             return .denied
