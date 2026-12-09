@@ -45,7 +45,16 @@ jobs:
           fi
 
       - name: Build Universal (.app arm64 + x86_64) & package zip
-        run: bash mac/build.sh
+        run: |
+          set +e
+          bash mac/build.sh 2>&1 | tee /tmp/build_mac.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            tail -n 30 /tmp/build_mac.log | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
       - name: Upload macOS Beta artifact (for testing & Codex review)
         uses: actions/upload-artifact@v4

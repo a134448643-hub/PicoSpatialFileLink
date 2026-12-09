@@ -55,7 +55,7 @@ echo "[4/5] Ad-hoc signing & verifying Universal architectures..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 lipo -info "$APP_BUNDLE/Contents/MacOS/PicoSpatialFileLinkMac"
-lipo -verify_arch arm64 x86_64 "$APP_BUNDLE/Contents/MacOS/PicoSpatialFileLinkMac"
+lipo "$APP_BUNDLE/Contents/MacOS/PicoSpatialFileLinkMac" -verify_arch arm64 x86_64
 
 echo "[5/5] Packaging $ZIP_PATH..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
