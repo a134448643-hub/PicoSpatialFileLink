@@ -19,9 +19,11 @@ public final class NullSelectionWatcher: SelectionWatching {
 }
 
 /// macOS native selection & drop target watcher:
-/// 1) Tracks selected files in Finder / Desktop via AppleScript on a dedicated serial queue (ignores folders).
-/// 2) Uses a listenOnly CGEventTap (with NSEvent global monitor fallback) for VR -> Mac left-click confirm / right-click & ESC cancel.
-/// 3) Uses CGWindowListCopyWindowInfo in Quartz top-left coordinates to strictly allow ONLY macOS Desktop & Finder folders.
+/// 1) Executes all NSAppleScript queries strictly on the main thread (per Apple's thread-safety requirement),
+///    while keeping CGEventTap callbacks completely non-blocking.
+/// 2) Identifies Finder windows strictly by CGWindowNumber (`id of w`) and unique Quartz bounds — never relies on
+///    kCGWindowName (which requires Screen Recording) and never guesses `front Finder window` when ambiguous.
+/// 3) Strictly allows ONLY macOS Desktop & Finder folders (ignores QQ, WeChat, browsers, and all other apps).
 public final class FinderWatcher: SelectionWatching {
     public var onPcSelectionChanged: (([String]) -> Void)?
     public var onVrSelectionHoverChanged: ((DropTargetInfo?) -> Void)?
@@ -29,9 +31,21 @@ public final class FinderWatcher: SelectionWatching {
     public var onVrSelectionCancelRequested: (() -> Void)?
     public var onVrPointerLeftDetected: (() -> Void)?
 
+    private struct WindowHit {
+        /// "desktop" | "finder" | "ignore"
+        let kind: String
+        let windowId: Int
+        let windowBounds: CGRect
+    }
+
+    private enum FinderFolderResolution {
+        case folder(String)
+        case virtualView
+        case indeterminate(String)
+    }
+
     private let config: AppConfig
     private let stateLock = NSLock()
-    private let scriptQueue = DispatchQueue(label: "io.github.picospatiallink.applescript", qos: .userInitiated)
 
     private var active = false
     private var vrSelectionActive = false
@@ -39,19 +53,20 @@ public final class FinderWatcher: SelectionWatching {
     private var vrPointerUpdatedAt = Date.distantPast
 
     private var pcDownPt: CGPoint = .zero
-    private var pcDownValidForConfirm = false
+    private var pcDownHit: WindowHit?
     private var lastMousePt: CGPoint = .zero
     private var hasLastMousePt = false
     private var lastHoverPollAt = Date.distantPast
     private var lastHoverKey = ""
+    private var hoverQueryInFlight = false
     private var hoverCacheAt = Date.distantPast
     private var hoverCacheWinId: Int = -1
+    private var hoverCacheBounds: CGRect = .zero
     private var hoverCacheTarget: DropTargetInfo?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var globalMonitor: Any?
-    private var localMonitor: Any?
     private var pollWorkItem: DispatchWorkItem?
     private var tapRetryTimer: Timer?
 
@@ -62,7 +77,29 @@ public final class FinderWatcher: SelectionWatching {
     }
 
     deinit {
-        stopMonitoringOnMain()
+        let tap = eventTap
+        let src = runLoopSource
+        let gm = globalMonitor
+        let timer = tapRetryTimer
+        let poll = pollWorkItem
+        let cleanup = {
+            timer?.invalidate()
+            poll?.cancel()
+            if let t = tap {
+                CGEvent.tapEnable(tap: t, enable: false)
+            }
+            if let s = src {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes)
+            }
+            if let m = gm {
+                NSEvent.removeMonitor(m)
+            }
+        }
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
+        }
     }
 
     public func setActive(_ isActive: Bool) {
@@ -73,8 +110,9 @@ public final class FinderWatcher: SelectionWatching {
             if !isActive {
                 self.vrSelectionActive = false
                 self.vrPointerInside = false
-                self.pcDownValidForConfirm = false
+                self.pcDownHit = nil
                 self.lastHoverKey = ""
+                self.hoverQueryInFlight = false
             }
             self.stateLock.unlock()
 
@@ -89,9 +127,10 @@ public final class FinderWatcher: SelectionWatching {
     public func setVrSelectionActive(_ isActive: Bool) {
         stateLock.lock()
         vrSelectionActive = isActive
-        pcDownValidForConfirm = false
+        pcDownHit = nil
         lastHoverKey = ""
         lastHoverPollAt = .distantPast
+        hoverCacheAt = .distantPast
         stateLock.unlock()
     }
 
@@ -101,7 +140,7 @@ public final class FinderWatcher: SelectionWatching {
         vrPointerInside = inside
         vrPointerUpdatedAt = Date()
         if inside {
-            pcDownValidForConfirm = false
+            pcDownHit = nil
             lastHoverKey = ""
         } else if changed {
             lastHoverKey = ""
@@ -115,10 +154,13 @@ public final class FinderWatcher: SelectionWatching {
     }
 
     public func queryActivePcSelection() -> [String] {
+        if Thread.isMainThread {
+            return Self.readFinderSelectionPathsOnMain()
+        }
         var result: [String] = []
         let sem = DispatchSemaphore(value: 0)
-        scriptQueue.async {
-            result = Self.readFinderSelectionPathsSync()
+        DispatchQueue.main.async {
+            result = Self.readFinderSelectionPathsOnMain()
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 1.8)
@@ -130,7 +172,6 @@ public final class FinderWatcher: SelectionWatching {
     private func startMonitoringOnMain() {
         installEventTapIfPossible()
         if eventTap == nil && globalMonitor == nil {
-            // Fallback global monitor if Accessibility has not been granted yet
             let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .mouseMoved, .keyDown]
             globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] ev in
                 self?.handleFallbackAppKitEvent(ev)
@@ -166,10 +207,6 @@ public final class FinderWatcher: SelectionWatching {
         if let gm = globalMonitor {
             NSEvent.removeMonitor(gm)
             globalMonitor = nil
-        }
-        if let lm = localMonitor {
-            NSEvent.removeMonitor(lm)
-            localMonitor = nil
         }
     }
 
@@ -234,6 +271,8 @@ public final class FinderWatcher: SelectionWatching {
         handleQuartzEvent(type: cgType, location: quartzPt, keyCode: Int64(event.keyCode))
     }
 
+    /// Runs synchronously in the event tap / global monitor callback — MUST stay ultra-fast and non-blocking.
+    /// Any NSAppleScript call is deferred asynchronously onto DispatchQueue.main.
     private func handleQuartzEvent(type: CGEventType, location pt: CGPoint, keyCode: Int64) {
         stateLock.lock()
         guard active else {
@@ -251,7 +290,9 @@ public final class FinderWatcher: SelectionWatching {
             lastHoverKey = ""
             lastHoverPollAt = .distantPast
             stateLock.unlock()
-            onVrPointerLeftDetected?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onVrPointerLeftDetected?()
+            }
             return
         }
 
@@ -264,51 +305,76 @@ public final class FinderWatcher: SelectionWatching {
             if type == .rightMouseDown || (type == .keyDown && keyCode == 53) { // ESC = 53
                 stateLock.lock()
                 vrSelectionActive = false
-                pcDownValidForConfirm = false
+                pcDownHit = nil
                 lastHoverKey = ""
                 stateLock.unlock()
-                onVrSelectionCancelRequested?()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVrSelectionCancelRequested?()
+                }
                 return
             }
             if type == .leftMouseDown {
                 let hit = quickClassifyWindowAt(quartzPoint: pt)
                 stateLock.lock()
                 pcDownPt = pt
-                pcDownValidForConfirm = (hit.kind != "ignore")
+                pcDownHit = (hit.kind != "ignore") ? hit : nil
                 stateLock.unlock()
                 return
             }
             if type == .leftMouseUp {
                 stateLock.lock()
-                let valid = pcDownValidForConfirm
+                let downHit = pcDownHit
                 let downPt = pcDownPt
-                pcDownValidForConfirm = false
+                pcDownHit = nil
                 stateLock.unlock()
-                if valid && abs(pt.x - downPt.x) <= 18 && abs(pt.y - downPt.y) <= 18 {
-                    scriptQueue.async { [weak self] in
+                if let downHit = downHit, abs(pt.x - downPt.x) <= 18 && abs(pt.y - downPt.y) <= 18 {
+                    let upHit = quickClassifyWindowAt(quartzPoint: pt)
+                    guard upHit.kind == downHit.kind && (upHit.kind != "finder" || upHit.windowId == downHit.windowId) else {
+                        return
+                    }
+                    // Resolve Finder target on main queue AFTER returning from event tap callback
+                    DispatchQueue.main.async { [weak self] in
                         guard let self = self else { return }
-                        let target = self.resolveDropTarget(quartzPoint: pt)
-                        if target.kind != "ignore" {
-                            self.stateLock.lock()
-                            self.vrSelectionActive = false
-                            self.lastHoverKey = ""
-                            self.stateLock.unlock()
+                        self.stateLock.lock()
+                        let stillSel = self.vrSelectionActive && !self.vrPointerInside
+                        self.stateLock.unlock()
+                        guard stillSel else { return }
+
+                        let target = self.resolveDropTargetOnMain(hit: upHit)
+                        if target.kind == "ignore" { return }
+                        if target.kind == "indeterminate" {
+                            // Do NOT clear vrSelectionActive and do NOT guess another window; notify engine to stop & warn.
                             self.onVrSelectionConfirmRequested?(target)
+                            return
                         }
+                        self.stateLock.lock()
+                        self.vrSelectionActive = false
+                        self.lastHoverKey = ""
+                        self.stateLock.unlock()
+                        self.onVrSelectionConfirmRequested?(target)
                     }
                 }
                 return
             }
             if type == .mouseMoved {
                 stateLock.lock()
-                let shouldPoll = now.timeIntervalSince(lastHoverPollAt) >= 0.12
-                if shouldPoll { lastHoverPollAt = now }
+                let shouldPoll = !hoverQueryInFlight && now.timeIntervalSince(lastHoverPollAt) >= 0.16
+                if shouldPoll {
+                    lastHoverPollAt = now
+                    hoverQueryInFlight = true
+                }
                 stateLock.unlock()
                 if shouldPoll {
-                    scriptQueue.async { [weak self] in
+                    let hit = quickClassifyWindowAt(quartzPoint: pt)
+                    DispatchQueue.main.async { [weak self] in
                         guard let self = self else { return }
-                        let target = self.peekHoverTarget(quartzPoint: pt)
-                        let key = "\(target.kind)|\(target.label)"
+                        defer {
+                            self.stateLock.lock()
+                            self.hoverQueryInFlight = false
+                            self.stateLock.unlock()
+                        }
+                        let target = self.peekHoverTargetOnMain(hit: hit)
+                        let key = "\(target.kind)|\(target.path)|\(target.label)"
                         self.stateLock.lock()
                         let stillSel = self.vrSelectionActive && !self.vrPointerInside
                         let changed = stillSel && (key != self.lastHoverKey)
@@ -328,7 +394,7 @@ public final class FinderWatcher: SelectionWatching {
         if !vrSel && type == .leftMouseUp {
             let hit = quickClassifyWindowAt(quartzPoint: pt)
             if hit.kind == "desktop" || hit.kind == "finder" {
-                scheduleFinderSelectionPoll(delay: 0.11)
+                scheduleFinderSelectionPoll(delay: 0.12)
             }
         }
     }
@@ -339,29 +405,19 @@ public final class FinderWatcher: SelectionWatching {
             self.pollWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
-                self.scriptQueue.async { [weak self] in
-                    guard let self = self else { return }
-                    let files = Self.readFinderSelectionPathsSync()
-                    self.onPcSelectionChanged?(files)
-                }
+                let files = Self.readFinderSelectionPathsOnMain()
+                self.onPcSelectionChanged?(files)
             }
             self.pollWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
-    // MARK: - Window Hit-Testing (Quartz Top-Left Coordinates)
-
-    private struct WindowHit {
-        /// "desktop" | "finder" | "ignore"
-        let kind: String
-        let windowId: Int
-        let windowName: String
-    }
+    // MARK: - Window Hit-Testing (Quartz Top-Left Coordinates, No Screen Recording Permission Needed)
 
     private func quickClassifyWindowAt(quartzPoint pt: CGPoint) -> WindowHit {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return WindowHit(kind: "desktop", windowId: 0, windowName: "")
+            return WindowHit(kind: "desktop", windowId: 0, windowBounds: .zero)
         }
 
         for info in list {
@@ -378,24 +434,23 @@ public final class FinderWatcher: SelectionWatching {
 
             let ownerPid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
             if ownerPid == selfPid {
-                return WindowHit(kind: "ignore", windowId: -1, windowName: "")
+                return WindowHit(kind: "ignore", windowId: -1, windowBounds: rect)
             }
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
             if ownerName == "Dock" || ownerName == "Window Server" || ownerName == "Control Center" || ownerName == "Notification Center" {
-                return WindowHit(kind: "ignore", windowId: -1, windowName: "")
+                return WindowHit(kind: "ignore", windowId: -1, windowBounds: rect)
             }
 
             let winId = (info[kCGWindowNumber as String] as? Int) ?? 0
-            let winName = (info[kCGWindowName as String] as? String) ?? ""
             if isFinderProcess(pid: ownerPid, ownerName: ownerName) {
-                return WindowHit(kind: "finder", windowId: winId, windowName: winName)
+                return WindowHit(kind: "finder", windowId: winId, windowBounds: rect)
             }
             // Any third-party app (QQ, WeChat, Safari, Chrome, etc.) is strictly ignored!
-            return WindowHit(kind: "ignore", windowId: winId, windowName: winName)
+            return WindowHit(kind: "ignore", windowId: winId, windowBounds: rect)
         }
 
         // No normal layer-0 window covers this point -> user is pointing at macOS Desktop!
-        return WindowHit(kind: "desktop", windowId: 0, windowName: "")
+        return WindowHit(kind: "desktop", windowId: 0, windowBounds: .zero)
     }
 
     private func isFinderProcess(pid: Int32, ownerName: String) -> Bool {
@@ -406,29 +461,34 @@ public final class FinderWatcher: SelectionWatching {
         return false
     }
 
-    private func peekHoverTarget(quartzPoint pt: CGPoint) -> DropTargetInfo {
-        let hit = quickClassifyWindowAt(quartzPoint: pt)
+    private func peekHoverTargetOnMain(hit: WindowHit) -> DropTargetInfo {
         if hit.kind == "ignore" { return DropTargetInfo(kind: "ignore") }
         if hit.kind == "desktop" {
             return DropTargetInfo(kind: "desktop", path: AppConfig.desktopPath(), label: "桌面")
         }
         stateLock.lock()
-        let cachedValid = (hit.windowId == hoverCacheWinId) && Date().timeIntervalSince(hoverCacheAt) < 0.8
+        let sameWin = (hit.windowId == hoverCacheWinId) && (hit.windowBounds == hoverCacheBounds)
+        let cachedValid = sameWin && Date().timeIntervalSince(hoverCacheAt) < 0.75
         let cached = hoverCacheTarget
         stateLock.unlock()
         if cachedValid, let c = cached { return c }
 
-        let resolved = resolveDropTarget(quartzPoint: pt)
+        // During hover, avoid triggering an unrequested Automation permission prompt if not yet granted
+        if SystemSetup.checkFinderAutomationPermission(prompt: false) != .granted {
+            return DropTargetInfo(kind: "indeterminate", path: "", label: "需授予「自动化（访达）」权限以识别目标文件夹")
+        }
+
+        let resolved = resolveDropTargetOnMain(hit: hit)
         stateLock.lock()
         hoverCacheWinId = hit.windowId
+        hoverCacheBounds = hit.windowBounds
         hoverCacheAt = Date()
         hoverCacheTarget = resolved
         stateLock.unlock()
         return resolved
     }
 
-    private func resolveDropTarget(quartzPoint pt: CGPoint) -> DropTargetInfo {
-        let hit = quickClassifyWindowAt(quartzPoint: pt)
+    private func resolveDropTargetOnMain(hit: WindowHit) -> DropTargetInfo {
         let desktop = AppConfig.desktopPath()
         let fallbackDir = config.effectiveFallbackDir()
         let fallbackLabel = (fallbackDir == desktop) ? "桌面" : ((fallbackDir as NSString).lastPathComponent)
@@ -437,18 +497,23 @@ public final class FinderWatcher: SelectionWatching {
             return DropTargetInfo(kind: "desktop", path: desktop, label: "桌面")
         }
         if hit.kind == "finder" {
-            if let folder = Self.queryFinderWindowFolderSync(preferredWindowName: hit.windowName) {
+            switch Self.queryFinderWindowFolderOnMain(windowId: hit.windowId, windowBounds: hit.windowBounds) {
+            case .folder(let folder):
                 let label = (folder as NSString).lastPathComponent
                 return DropTargetInfo(kind: "explorer", path: folder, label: label.isEmpty ? folder : label)
+            case .virtualView:
+                return DropTargetInfo(kind: "explorer-virtual", path: fallbackDir, label: fallbackLabel)
+            case .indeterminate(let reason):
+                return DropTargetInfo(kind: "indeterminate", path: "", label: reason)
             }
-            return DropTargetInfo(kind: "explorer-virtual", path: fallbackDir, label: fallbackLabel)
         }
         return DropTargetInfo(kind: "ignore")
     }
 
-    // MARK: - AppleScript Finder Queries (Always Called on scriptQueue)
+    // MARK: - AppleScript Finder Queries (Strictly Main-Thread Only)
 
-    private static func readFinderSelectionPathsSync() -> [String] {
+    private static func readFinderSelectionPathsOnMain() -> [String] {
+        dispatchPrecondition(condition: .onQueue(.main))
         let scriptSource = """
         tell application "Finder"
             if not running then return ""
@@ -467,7 +532,7 @@ public final class FinderWatcher: SelectionWatching {
             end try
         end tell
         """
-        guard let output = runAppleScript(scriptSource), !output.isEmpty else { return [] }
+        guard let output = runAppleScriptOnMain(scriptSource), !output.isEmpty else { return [] }
         let fm = FileManager.default
         var files: [String] = []
         for rawLine in output.components(separatedBy: .newlines) {
@@ -482,44 +547,92 @@ public final class FinderWatcher: SelectionWatching {
         return files
     }
 
-    private static func queryFinderWindowFolderSync(preferredWindowName: String) -> String? {
-        let escapedName = preferredWindowName
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+    /// Resolves the exact clicked Finder window's active tab directory using CGWindowNumber (`id of w`) first,
+    /// then unique Quartz bounds (`bounds of w`) — never relies on window title and never guesses `front Finder window`.
+    private static func queryFinderWindowFolderOnMain(windowId: Int, windowBounds: CGRect) -> FinderFolderResolution {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let bx = Int(round(windowBounds.minX))
+        let by = Int(round(windowBounds.minY))
+        let br = Int(round(windowBounds.maxX))
+        let bb = Int(round(windowBounds.maxY))
+
         let scriptSource = """
         tell application "Finder"
-            if not running then return ""
+            if not running then return "ERR:NOT_RUNNING"
+            set targetId to \(windowId)
+            set bx to \(bx)
+            set by to \(by)
+            set br to \(br)
+            set bb to \(bb)
             try
-                set targetName to "\(escapedName)"
-                if targetName is not "" then
-                    repeat with w in Finder windows
-                        try
-                            if (name of w as text) is targetName then
-                                return POSIX path of (target of w as alias)
-                            end if
-                        end try
-                    end repeat
-                end if
-                if (count of Finder windows) > 0 then
-                    return POSIX path of (target of front Finder window as alias)
-                end if
+                set winList to every Finder window
             on error
-                return ""
+                return "ERR:SCRIPT"
             end try
-            return ""
+            if targetId > 0 then
+                repeat with w in winList
+                    try
+                        if (id of w as integer) is targetId then
+                            try
+                                return "OK:" & POSIX path of (target of w as alias)
+                            on error
+                                return "VIRTUAL"
+                            end try
+                        end if
+                    end try
+                end repeat
+            end if
+            set matchedCount to 0
+            set matchedResult to ""
+            repeat with w in winList
+                try
+                    set wb to bounds of w
+                    set wl to item 1 of wb
+                    set wt to item 2 of wb
+                    set wr to item 3 of wb
+                    set wbBot to item 4 of wb
+                    if (wl - bx) >= -6 and (wl - bx) <= 6 and (wt - by) >= -6 and (wt - by) <= 6 and (wr - br) >= -6 and (wr - br) <= 6 and (wbBot - bb) >= -6 and (wbBot - bb) <= 6 then
+                        set matchedCount to matchedCount + 1
+                        try
+                            set matchedResult to "OK:" & POSIX path of (target of w as alias)
+                        on error
+                            set matchedResult to "VIRTUAL"
+                        end try
+                    end if
+                end try
+            end repeat
+            if matchedCount is 1 then
+                return matchedResult
+            else if matchedCount > 1 then
+                return "ERR:AMBIGUOUS"
+            end if
+            return "ERR:NOT_FOUND"
         end tell
         """
-        guard let raw = runAppleScript(scriptSource) else { return nil }
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: cleaned, isDirectory: &isDir) && isDir.boolValue {
-            return cleaned
+
+        guard let raw = runAppleScriptOnMain(scriptSource) else {
+            return .indeterminate("无法读取访达窗口，请在系统设置开启「自动化 → 访达」权限")
         }
-        return nil
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("OK:") {
+            let folder = String(cleaned.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            var isDir: ObjCBool = false
+            if !folder.isEmpty && FileManager.default.fileExists(atPath: folder, isDirectory: &isDir) && isDir.boolValue {
+                return .folder(folder)
+            }
+            return .indeterminate("目标访达目录不可访问，已停止发送")
+        }
+        if cleaned == "VIRTUAL" {
+            return .virtualView
+        }
+        if cleaned == "ERR:AMBIGUOUS" {
+            return .indeterminate("检测到重叠的访达窗口，无法确认目标目录，已停止发送")
+        }
+        return .indeterminate("无法确认所点击的访达窗口目录，已停止发送（可点击桌面或前置目标窗口重试）")
     }
 
-    private static func runAppleScript(_ source: String) -> String? {
+    private static func runAppleScriptOnMain(_ source: String) -> String? {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard let script = NSAppleScript(source: source) else { return nil }
         var errDict: NSDictionary?
         let desc = script.executeAndReturnError(&errDict)

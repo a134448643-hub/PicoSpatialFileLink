@@ -526,10 +526,16 @@ public final class BridgeEngine: HttpBridgeRequestHandling {
             ? sel.files[0].name
             : (sel.files.count > 0 ? "\(sel.files.count) 个头显文件" : "\(dirCount) 个头显文件夹")
         let sub: String
-        if let t = target, t.kind != "ignore", !t.label.isEmpty {
+        let tone: String
+        if let t = target, t.kind == "indeterminate", !t.label.isEmpty {
+            sub = t.label
+            tone = "error"
+        } else if let t = target, t.kind != "ignore", !t.label.isEmpty {
             sub = "左键发送到「\(t.label)」 · 右键/ESC 取消"
+            tone = "info"
         } else {
             sub = "移到桌面或 Finder 文件夹左键发送 · 右键/ESC 取消"
+            tone = "info"
         }
         stateLock.lock()
         lastVrHoverSubtitle = sub
@@ -537,7 +543,7 @@ public final class BridgeEngine: HttpBridgeRequestHandling {
         overlay.showDragOverlay(
             title: title,
             subtitle: sub,
-            tone: "info",
+            tone: tone,
             count: max(sel.files.count, dirCount),
             thumbBase64: sel.thumbBase64,
             autoHideMs: 0
@@ -546,6 +552,19 @@ public final class BridgeEngine: HttpBridgeRequestHandling {
 
     public func onVrSelectionConfirmRequested(_ target: DropTargetInfo) {
         guard target.kind != "ignore" else { return }
+        if target.kind == "indeterminate" {
+            let reason = target.label.isEmpty ? "无法确认目标访达窗口，已停止发送" : target.label
+            log("停止发送：\(reason)")
+            overlay.showDragOverlay(
+                title: "已停止发送（目标窗口不明确）",
+                subtitle: reason,
+                tone: "error",
+                count: 0,
+                thumbBase64: nil,
+                autoHideMs: 3200
+            )
+            return
+        }
         stateLock.lock()
         guard let sel = activeVrSelection, !sel.exporting, !exportBusy else {
             stateLock.unlock()
@@ -795,25 +814,33 @@ public final class BridgeEngine: HttpBridgeRequestHandling {
 
             pairLock.lock()
             let storedSecret = config.getTrustedDeviceSecret(deviceId)
-            if !storedSecret.isEmpty && !pairChallenge.isEmpty && !pairProof.isEmpty && consumePairChallengeLocked(pairChallenge) {
-                let expected = Self.computeHmacSha256Hex(secret: storedSecret, message: "\(deviceId)|\(pairChallenge)")
-                if Self.constantTimeEquals(expected, pairProof) {
-                    authorized = true
-                    activeSecret = storedSecret
+            var rejectImmediately = false
+
+            if !storedSecret.isEmpty {
+                if !pairProof.isEmpty {
+                    if !pairChallenge.isEmpty && consumePairChallengeLocked(pairChallenge) {
+                        let expected = Self.computeHmacSha256Hex(secret: storedSecret, message: "\(deviceId)|\(pairChallenge)")
+                        if Self.constantTimeEquals(expected, pairProof) {
+                            authorized = true
+                            activeSecret = storedSecret
+                        }
+                    }
+                    if !authorized {
+                        // Trusted device presented an invalid or replayed HMAC proof: reject immediately.
+                        rejectImmediately = true
+                    }
+                } else if let approvedAt = recentlyApprovedAt[deviceId], Date().timeIntervalSince(approvedAt) <= 5.0 {
+                    // Never auto-authorize or re-send pairSecret without valid HMAC proof; reject rapid duplicate retry.
+                    rejectImmediately = true
                 }
             }
 
-            if !authorized && !storedSecret.isEmpty {
-                if let approvedAt = recentlyApprovedAt[deviceId], Date().timeIntervalSince(approvedAt) <= 20.0 {
-                    authorized = true
-                    newlyIssued = true
-                    activeSecret = storedSecret
-                }
-            }
-
-            if !authorized, let cb = authorizeDeviceCallback {
+            if !authorized && !rejectImmediately, let cb = authorizeDeviceCallback {
                 authorized = cb(deviceId, deviceName, req.remoteIp)
                 if authorized {
+                    if !pairChallenge.isEmpty {
+                        _ = consumePairChallengeLocked(pairChallenge)
+                    }
                     activeSecret = Self.generateTokenHex(byteCount: 16)
                     newlyIssued = true
                     config.trustDeviceWithSecret(deviceId: deviceId, pairSecret: activeSecret)
@@ -1097,12 +1124,20 @@ public final class BridgeEngine: HttpBridgeRequestHandling {
             return
         }
 
-        // Test-only trigger helper when running in headless CI self-test mode
+        // Test-only trigger helpers when running in headless CI self-test mode
         if enableTestRoutes && req.method == "POST" && path == "/api/test/confirm-export" {
             let body = req.readJsonBody()
             let dir = (body["targetDir"] as? String) ?? config.effectiveFallbackDir()
             let label = (body["targetLabel"] as? String) ?? "测试目录"
-            onVrSelectionConfirmRequested(DropTargetInfo(kind: "explorer", path: dir, label: label))
+            let kind = (body["targetKind"] as? String) ?? "explorer"
+            onVrSelectionConfirmRequested(DropTargetInfo(kind: kind, path: dir, label: label))
+            HttpBridgeServer.writeJson(fd: clientFd, statusCode: 200, payload: ["ok": true])
+            return
+        }
+        if enableTestRoutes && req.method == "POST" && path == "/api/test/select-files" {
+            let body = req.readJsonBody()
+            let paths = (body["paths"] as? [String]) ?? []
+            onPcSelectionChanged(paths)
             HttpBridgeServer.writeJson(fd: clientFd, statusCode: 200, payload: ["ok": true])
             return
         }

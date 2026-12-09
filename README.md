@@ -20,7 +20,7 @@
 - **PC 端（`PICOSpacePro文件互传.exe`）**
   - 纯 C# `.NET Framework 4.8` 单文件原生程序（~195 KB，零外部依赖，免管理员运行），支持低功耗休眠待命、首次头显配对授权（本地持久信任，可在托盘清除）、开机静默自启、关闭隐藏托盘、一键防火墙放行、专用/公用网络检测修复、多屏/虚拟屏跟随鼠标弹出与 Per-Monitor DPI 自适应；头显左下角点击「已联动」胶囊可直接唤出电脑端设置窗口。
 - **macOS 端（`mac/` · Beta）**
-  - 纯原生 Swift / AppKit（Universal `arm64 + x86_64`，零第三方依赖，与现有 PICO OS 6 头显 APK 完全兼容无需升级 APK）。支持双向互传（桌面与 Finder 文件夹直写）、HMAC-SHA256 双向挑战配对、菜单栏常驻、开机静默自启（LaunchAgent）、头显端唤出 Mac 设置窗口与一键复制诊断日志。首次使用需在「系统设置 → 隐私与安全性」授予**辅助功能**与**自动化（访达）**权限；由于未购买 Apple 开发者签名，首次打开未公证 Beta 包请右键点击 App →「打开」（或在终端执行 `xattr -dr com.apple.quarantine "/Applications/PICOSpacePro文件互传.app"`）。
+  - 纯原生 Swift / AppKit（Universal `arm64 + x86_64`，零第三方依赖，与现有 PICO OS 6 头显 APK 完全兼容无需升级 APK）。支持双向互传（桌面与 Finder 文件夹直写，严格忽略 QQ/微信等第三方应用，且窗口无法唯一确认时停止发送防错写）、HMAC-SHA256 双向挑战配对、菜单栏常驻、开机静默自启（LaunchAgent）、头显端唤出 Mac 设置窗口与一键复制诊断日志。首次使用需在「系统设置 → 隐私与安全性」授予**辅助功能**与**自动化（访达）**权限；由于未购买 Apple 开发者签名与公证，首次打开如提示无法验证开发者，请按 Apple 官方流程在「系统设置 → 隐私与安全性」底部点击**「仍要打开」**（或在终端执行 `xattr -dr com.apple.quarantine "/Applications/PICOSpacePro文件互传.app"`）。
 
 ---
 

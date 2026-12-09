@@ -259,6 +259,39 @@ def main():
                 saved_cfg = json.load(f)
             assert saved_cfg["trustedDeviceSecrets"]["vr-ci-device-01"] == secret1
             print("[PASS] 4. First-time pairing issues token, pairSecret, valid pcProof, and persists secret")
+
+            # 4b. SAME-PROCESS immediate post-approval security tests (no unauthenticated retry bypass!)
+            _, ping_same1 = http_json(port1, "GET", "/api/ping")
+            st_empty, resp_empty = http_json(port1, "POST", "/api/pair/request", body={
+                "deviceId": "vr-ci-device-01",
+                "deviceName": "PICO-CI",
+                "pairChallenge": ping_same1["pairChallenge"],
+                "pairProof": "",
+            })
+            assert st_empty == 403 and "pairSecret" not in resp_empty and "token" not in resp_empty, (st_empty, resp_empty)
+
+            _, ping_same2 = http_json(port1, "GET", "/api/ping")
+            st_wrong, resp_wrong = http_json(port1, "POST", "/api/pair/request", body={
+                "deviceId": "vr-ci-device-01",
+                "deviceName": "PICO-CI",
+                "pairChallenge": ping_same2["pairChallenge"],
+                "pairProof": "f" * 64,
+            })
+            assert st_wrong == 403 and "pairSecret" not in resp_wrong and "token" not in resp_wrong, (st_wrong, resp_wrong)
+
+            # Valid HMAC in the same process immediately after approval must work without re-sending pairSecret
+            _, ping_same3 = http_json(port1, "GET", "/api/ping")
+            ch_same3 = ping_same3["pairChallenge"]
+            st_same_ok, resp_same_ok = http_json(port1, "POST", "/api/pair/request", body={
+                "deviceId": "vr-ci-device-01",
+                "deviceName": "PICO-CI",
+                "pairChallenge": ch_same3,
+                "pairProof": hmac_hex(secret1, f"vr-ci-device-01|{ch_same3}"),
+            })
+            assert st_same_ok == 200 and resp_same_ok["authorized"] is True, (st_same_ok, resp_same_ok)
+            assert "pairSecret" not in resp_same_ok, "Same-process reconnect must NEVER re-transmit pairSecret"
+            assert resp_same_ok.get("pcProof") == hmac_hex(secret1, f"pc|{ch_same3}|{resp_same_ok['token']}")
+            print("[PASS] 4b. Same-process immediate post-approval blocks empty/invalid proofs and omits pairSecret")
         finally:
             proc1.terminate()
             proc1.wait(timeout=5)
@@ -373,9 +406,32 @@ def main():
                 assert f.read() == b"TRAVERSAL-SANITIZED-OK"
             print("[PASS] 9. VR -> Mac atomic non-overwriting transfer, stale seq guard & traversal sanitization verified")
 
+            # 9b. Indeterminate Finder target must STOP transfer and NOT write any files
+            st_ind, _ = http_json(port2, "POST", "/api/vr/selection", headers=auth_hdr, body={
+                "seq": 100,
+                "vrHost": "127.0.0.1",
+                "vrPort": vr_port,
+                "vrToken": MockVrHandler.vr_token,
+                "files": [
+                    {"path": "/sdcard/hello.txt", "name": "should_not_write.txt", "relativePath": "should_not_write.txt", "bytes": 20},
+                ],
+                "dirs": [],
+            })
+            assert st_ind == 200
+            st_ind_exp, _ = http_json(port2, "POST", "/api/test/confirm-export", headers=auth_hdr, body={
+                "targetKind": "indeterminate",
+                "targetDir": "",
+                "targetLabel": "无法确认目标访达窗口",
+            })
+            assert st_ind_exp == 200
+            time.sleep(0.35)
+            assert not os.path.exists(os.path.join(out_dir, "should_not_write.txt")), "Indeterminate target must NOT write files!"
+            assert any("停止发送" in ln for ln in err2), f"Missing stop warning in {err2}"
+            print("[PASS] 9b. Indeterminate Finder window strictly stops transfer without writing")
+
             # 10. Truncated transfer must fail cleanly and delete temp .part file
             st_sel2, _ = http_json(port2, "POST", "/api/vr/selection", headers=auth_hdr, body={
-                "seq": 11,
+                "seq": 101,
                 "vrHost": "127.0.0.1",
                 "vrPort": vr_port,
                 "vrToken": MockVrHandler.vr_token,
@@ -395,6 +451,41 @@ def main():
             leftover = [fn for fn in os.listdir(out_dir) if "truncated" in fn or fn.endswith(".part")]
             assert not leftover, f"Truncated transfer left garbage files: {leftover}"
             print("[PASS] 10. Truncated HTTP body rejected with Content-Length check and .part cleaned up")
+
+            # 11. Mac -> VR direction: selection -> SSE pc-drag-active -> GET /api/pc/file -> POST /api/pc/drag-complete
+            mac_sample = os.path.join(tmp, "mac_to_vr.txt")
+            sample_bytes = b"MAC-TO-VR-STREAM-PAYLOAD-OK-2026"
+            with open(mac_sample, "wb") as f:
+                f.write(sample_bytes)
+            st_msel, _ = http_json(port2, "POST", "/api/test/select-files", headers=auth_hdr, body={"paths": [mac_sample]})
+            assert st_msel == 200
+
+            drag_ev = None
+            deadline_m = time.time() + 6.0
+            while time.time() < deadline_m:
+                try:
+                    ev_n, ev_d = ev_q.get(timeout=0.3)
+                    if ev_n == "pc-drag-active" and isinstance(ev_d, dict):
+                        drag_ev = ev_d
+                        break
+                except queue.Empty:
+                    continue
+            assert drag_ev is not None and len(drag_ev["files"]) == 1, drag_ev
+            drag_id = drag_ev["dragId"]
+            conn_dl = http.client.HTTPConnection("127.0.0.1", port2, timeout=8)
+            conn_dl.request("GET", f"/api/pc/file?dragId={drag_id}&index=0&token={tok2}")
+            dl_resp = conn_dl.getresponse()
+            dl_bytes = dl_resp.read()
+            conn_dl.close()
+            assert dl_resp.status == 200 and dl_bytes == sample_bytes, (dl_resp.status, dl_bytes)
+            st_done_m, _ = http_json(port2, "POST", "/api/pc/drag-complete", headers=auth_hdr, body={
+                "dragId": drag_id,
+                "done": True,
+                "okCount": 1,
+                "targetLabel": "文件互通",
+            })
+            assert st_done_m == 200
+            print("[PASS] 11. Mac -> VR SSE pc-drag-active + /api/pc/file byte-exact streaming + drag-complete verified")
         finally:
             if sse_stop is not None:
                 sse_stop.set()
