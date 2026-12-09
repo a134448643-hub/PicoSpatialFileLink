@@ -53,7 +53,7 @@ public enum SystemSetup {
         var desc = AEDesc()
         let createRc = data.withUnsafeBytes { rawBuf -> OSStatus in
             guard let ptr = rawBuf.baseAddress else { return kParamErr }
-            return AECreateDesc(typeAppBundleId, ptr, data.count, &desc)
+            return OSStatus(AECreateDesc(typeAppBundleId, ptr, data.count, &desc))
         }
         guard createRc == 0 else { return .notDetermined }
         defer { AEDisposeDesc(&desc) }

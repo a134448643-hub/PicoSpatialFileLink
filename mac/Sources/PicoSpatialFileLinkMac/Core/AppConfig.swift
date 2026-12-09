@@ -107,7 +107,7 @@ public final class AppConfig {
         if !fallbackDropDir.isEmpty && fm.fileExists(atPath: fallbackDropDir, isDirectory: &isDir) && isDir.boolValue {
             return fallbackDropDir
         }
-        return desktopPath()
+        return Self.desktopPath()
     }
 
     public static func desktopPath() -> String {
